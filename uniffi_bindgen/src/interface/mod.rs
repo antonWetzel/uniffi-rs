@@ -678,19 +678,26 @@ impl ComponentInterface {
         // Note: for languages like Python it's important to keep things in dependency order.
         // For example some FFI function definitions depend on FFI struct definitions, so the
         // function definitions come last.
-        self.builtin_ffi_definitions()
+        self.ffi_builtin_definitions()
+            .chain(self.ffi_callback_definitions())
+            .chain(self.iter_ffi_function_definitions().map(Into::into))
+    }
+
+    /// Iterate over the built-in FFI callback and struct definitions.
+    pub fn ffi_builtin_definitions(&self) -> impl Iterator<Item = FfiDefinition> + '_ {
+        self.builtin_ffi_definitions().into_iter()
+    }
+
+    /// Iterate over callback-interface FFI callback and struct definitions.
+    pub fn ffi_callback_definitions(&self) -> impl Iterator<Item = FfiDefinition> + '_ {
+        self.callback_interface_callback_definitions()
             .into_iter()
-            .chain(
-                self.callback_interface_callback_definitions()
-                    .into_iter()
-                    .map(Into::into),
-            )
+            .map(Into::into)
             .chain(
                 self.callback_interface_vtable_definitions()
                     .into_iter()
                     .map(Into::into),
             )
-            .chain(self.iter_ffi_function_definitions().map(Into::into))
     }
 
     fn builtin_ffi_definitions(&self) -> impl IntoIterator<Item = FfiDefinition> + '_ {

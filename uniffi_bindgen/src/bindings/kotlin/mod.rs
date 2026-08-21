@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 mod gen_kotlin;
-use gen_kotlin::{generate_bindings, Config};
+use gen_kotlin::{generate_bindings, Config, SharedCrateStatus};
 #[cfg(feature = "bindgen-tests")]
 pub mod test;
 
@@ -51,6 +51,11 @@ pub fn generate(loader: &BindgenLoader, options: GenerateOptions) -> Result<()> 
         c.ci.derive_ffi_funcs()?;
     }
 
+    let shared_crate_package = components
+        .iter()
+        .find(|component| component.config.shared_crate)
+        .map(|component| component.config.package_name());
+
     for Component { ci, config, .. } in components {
         if let Some(crate_filter) = &options.crate_filter {
             if ci.crate_name() != crate_filter {
@@ -61,7 +66,18 @@ pub fn generate(loader: &BindgenLoader, options: GenerateOptions) -> Result<()> 
         let mut kt_file = full_bindings_path(&config, &options.out_dir);
         fs::create_dir_all(&kt_file)?;
         kt_file.push(format!("{}.kt", ci.namespace()));
-        fs::write(&kt_file, generate_bindings(&config, &ci)?)?;
+        let shared_crate = if config.shared_crate {
+            SharedCrateStatus::ThisCrate(
+                shared_crate_package
+                    .clone()
+                    .expect("shared crate package should have been found"),
+            )
+        } else if let Some(package_name) = &shared_crate_package {
+            SharedCrateStatus::OtherCrate(package_name.clone())
+        } else {
+            SharedCrateStatus::None
+        };
+        fs::write(&kt_file, generate_bindings(&config, &ci, shared_crate)?)?;
         if options.format {
             println!(
                 "Code generation complete, formatting with ktlint (use --no-format to disable)"

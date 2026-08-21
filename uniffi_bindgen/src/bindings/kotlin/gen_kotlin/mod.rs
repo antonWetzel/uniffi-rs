@@ -64,6 +64,27 @@ trait CodeType: Debug {
     }
 }
 
+/// Describes how this component relates to the configured shared Kotlin crate.
+#[derive(Debug, Clone)]
+pub(crate) enum SharedCrateStatus {
+    ThisCrate(String),
+    OtherCrate(String),
+    None,
+}
+
+impl SharedCrateStatus {
+    fn package_name(&self) -> Option<&str> {
+        match self {
+            Self::ThisCrate(package_name) | Self::OtherCrate(package_name) => Some(package_name),
+            Self::None => None,
+        }
+    }
+
+    fn include_ffi_definitions(&self) -> bool {
+        !matches!(self, Self::OtherCrate(_))
+    }
+}
+
 // config options to customize the generated Kotlin.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -80,6 +101,8 @@ pub struct Config {
     pub(super) external_packages: HashMap<String, String>,
     #[serde(default)]
     android: bool,
+    #[serde(default)]
+    pub(super) shared_crate: bool,
     #[serde(default)]
     android_cleaner: Option<bool>,
     #[serde(default)]
@@ -221,9 +244,13 @@ impl Config {
 }
 
 // Generate kotlin bindings for the given ComponentInterface, as a string.
-pub fn generate_bindings(config: &Config, ci: &ComponentInterface) -> Result<String> {
+pub fn generate_bindings(
+    config: &Config,
+    ci: &ComponentInterface,
+    shared_crate: SharedCrateStatus,
+) -> Result<String> {
     ensure_flat_enum_trait_methods_supported(ci)?;
-    KotlinWrapper::new(config.clone(), ci)
+    KotlinWrapper::new(config.clone(), ci, shared_crate)
         .context("failed to create a binding generator")?
         .render()
         .context("failed to render kotlin bindings")
@@ -279,15 +306,21 @@ impl ImportRequirement {
 pub struct TypeRenderer<'a> {
     config: &'a Config,
     ci: &'a ComponentInterface,
+    shared_crate: &'a SharedCrateStatus,
     // Track imports added with the `add_import()` macro
     imports: RefCell<BTreeSet<ImportRequirement>>,
 }
 
 impl<'a> TypeRenderer<'a> {
-    fn new(config: &'a Config, ci: &'a ComponentInterface) -> Self {
+    fn new(
+        config: &'a Config,
+        ci: &'a ComponentInterface,
+        shared_crate: &'a SharedCrateStatus,
+    ) -> Self {
         Self {
             config,
             ci,
+            shared_crate,
             imports: RefCell::new(BTreeSet::new()),
         }
     }
@@ -296,6 +329,22 @@ impl<'a> TypeRenderer<'a> {
     fn external_type_package_name(&self, module_path: &str, namespace: &str) -> String {
         self.config
             .external_package_name(module_path, Some(namespace))
+    }
+
+    fn external_type_rust_buffer_package_name(&self, module_path: &str, namespace: &str) -> String {
+        self.shared_crate
+            .package_name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.external_type_package_name(module_path, namespace))
+    }
+
+    fn external_type_rust_buffer_name(&self, name: &str) -> String {
+        match self.shared_crate {
+            SharedCrateStatus::ThisCrate(_) => "RustBuffer".to_owned(),
+            SharedCrateStatus::OtherCrate(_) | SharedCrateStatus::None => {
+                format!("RustBuffer{name}")
+            }
+        }
     }
 
     // The following methods are used by the `Types.kt` macros.
@@ -330,18 +379,24 @@ impl<'a> TypeRenderer<'a> {
 pub struct KotlinWrapper<'a> {
     config: Config,
     ci: &'a ComponentInterface,
+    shared_crate: SharedCrateStatus,
     type_helper_code: String,
     type_imports: BTreeSet<ImportRequirement>,
 }
 
 impl<'a> KotlinWrapper<'a> {
-    pub fn new(config: Config, ci: &'a ComponentInterface) -> Result<Self> {
-        let type_renderer = TypeRenderer::new(&config, ci);
+    pub fn new(
+        config: Config,
+        ci: &'a ComponentInterface,
+        shared_crate: SharedCrateStatus,
+    ) -> Result<Self> {
+        let type_renderer = TypeRenderer::new(&config, ci, &shared_crate);
         let type_helper_code = type_renderer.render()?;
         let type_imports = type_renderer.imports.into_inner();
         Ok(Self {
             config,
             ci,
+            shared_crate,
             type_helper_code,
             type_imports,
         })
@@ -379,6 +434,15 @@ impl<'a> KotlinWrapper<'a> {
 
     pub fn imports(&self) -> Vec<ImportRequirement> {
         self.type_imports.iter().cloned().collect()
+    }
+
+    pub fn ffi_definitions(&self) -> impl Iterator<Item = FfiDefinition> + '_ {
+        self.shared_crate
+            .include_ffi_definitions()
+            .then(|| self.ci)
+            .into_iter()
+            .flat_map(|ci| ci.ffi_builtin_definitions())
+            .chain(self.ci.ffi_callback_definitions())
     }
 }
 
@@ -498,11 +562,21 @@ impl KotlinCodeOracle {
         format!("Uniffi{}", nm.to_upper_camel_case())
     }
 
-    fn ffi_type_label_by_value(&self, ffi_type: &FfiType, ci: &ComponentInterface) -> String {
+    fn ffi_type_label_by_value(
+        &self,
+        ffi_type: &FfiType,
+        ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
+    ) -> String {
         match ffi_type {
-            FfiType::RustBuffer(_) => format!("{}.ByValue", self.ffi_type_label(ffi_type, ci)),
+            FfiType::RustBuffer(_) => {
+                format!(
+                    "{}.ByValue",
+                    self.ffi_type_label(ffi_type, ci, shared_crate)
+                )
+            }
             FfiType::Struct(name) => format!("{}.UniffiByValue", self.ffi_struct_name(name)),
-            _ => self.ffi_type_label(ffi_type, ci),
+            _ => self.ffi_type_label(ffi_type, ci, shared_crate),
         }
     }
 
@@ -513,10 +587,11 @@ impl KotlinCodeOracle {
         &self,
         ffi_type: &FfiType,
         ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
     ) -> String {
         match ffi_type {
             FfiType::UInt8 | FfiType::UInt16 => "Int".to_string(),
-            _ => self.ffi_type_label_by_value(ffi_type, ci),
+            _ => self.ffi_type_label_by_value(ffi_type, ci, shared_crate),
         }
     }
 
@@ -524,12 +599,17 @@ impl KotlinCodeOracle {
     ///
     /// The main requirement here is that all types must have default values or else the struct
     /// won't work in some JNA contexts.
-    fn ffi_type_label_for_ffi_struct(&self, ffi_type: &FfiType, ci: &ComponentInterface) -> String {
+    fn ffi_type_label_for_ffi_struct(
+        &self,
+        ffi_type: &FfiType,
+        ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
+    ) -> String {
         match ffi_type {
             // Make callbacks function pointers nullable. This matches the semantics of a C
             // function pointer better and allows for `null` as a default value.
             FfiType::Callback(name) => format!("{}?", self.ffi_callback_name(name)),
-            _ => self.ffi_type_label_by_value(ffi_type, ci),
+            _ => self.ffi_type_label_by_value(ffi_type, ci, shared_crate),
         }
     }
 
@@ -554,7 +634,12 @@ impl KotlinCodeOracle {
         }
     }
 
-    fn ffi_type_label_by_reference(&self, ffi_type: &FfiType, ci: &ComponentInterface) -> String {
+    fn ffi_type_label_by_reference(
+        &self,
+        ffi_type: &FfiType,
+        ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
+    ) -> String {
         match ffi_type {
             FfiType::Int8
             | FfiType::UInt8
@@ -566,14 +651,24 @@ impl KotlinCodeOracle {
             | FfiType::UInt64
             | FfiType::Float32
             | FfiType::Float64
-            | FfiType::Handle => format!("{}ByReference", self.ffi_type_label(ffi_type, ci)),
+            | FfiType::Handle => format!(
+                "{}ByReference",
+                self.ffi_type_label(ffi_type, ci, shared_crate)
+            ),
             // JNA structs default to ByReference
-            FfiType::RustBuffer(_) | FfiType::Struct(_) => self.ffi_type_label(ffi_type, ci),
+            FfiType::RustBuffer(_) | FfiType::Struct(_) => {
+                self.ffi_type_label(ffi_type, ci, shared_crate)
+            }
             _ => panic!("{ffi_type:?} by reference is not implemented"),
         }
     }
 
-    fn ffi_type_label(&self, ffi_type: &FfiType, ci: &ComponentInterface) -> String {
+    fn ffi_type_label(
+        &self,
+        ffi_type: &FfiType,
+        ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
+    ) -> String {
         match ffi_type {
             // Note that unsigned integers in Kotlin are currently experimental, but java.nio.ByteBuffer does not
             // support them yet. Thus, we use the signed variants to represent both signed and unsigned
@@ -586,7 +681,10 @@ impl KotlinCodeOracle {
             FfiType::Float64 => "Double".to_string(),
             FfiType::Handle => "Long".to_string(),
             FfiType::RustBuffer(maybe_external) => match maybe_external {
-                Some(external_meta) if external_meta.crate_name() != ci.crate_name() => {
+                Some(external_meta)
+                    if shared_crate.package_name().is_none()
+                        && external_meta.crate_name() != ci.crate_name() =>
+                {
                     format!("RustBuffer{}", external_meta.name)
                 }
                 _ => "RustBuffer".to_string(),
@@ -596,7 +694,7 @@ impl KotlinCodeOracle {
             FfiType::Callback(name) => self.ffi_callback_name(name),
             FfiType::Struct(name) => self.ffi_struct_name(name),
             FfiType::Reference(inner) | FfiType::MutReference(inner) => {
-                self.ffi_type_label_by_reference(inner, ci)
+                self.ffi_type_label_by_reference(inner, ci, shared_crate)
             }
             FfiType::VoidPointer => "Pointer".to_string(),
         }
@@ -867,8 +965,9 @@ mod filters {
         type_: &FfiType,
         _: &dyn askama::Values,
         ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
     ) -> Result<String, askama::Error> {
-        Ok(KotlinCodeOracle.ffi_type_label_by_value(type_, ci))
+        Ok(KotlinCodeOracle.ffi_type_label_by_value(type_, ci, shared_crate))
     }
 
     #[askama::filter_fn]
@@ -876,8 +975,9 @@ mod filters {
         type_: &FfiType,
         _: &dyn askama::Values,
         ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
     ) -> Result<String, askama::Error> {
-        Ok(KotlinCodeOracle.ffi_type_label_for_direct_return(type_, ci))
+        Ok(KotlinCodeOracle.ffi_type_label_for_direct_return(type_, ci, shared_crate))
     }
 
     #[askama::filter_fn]
@@ -885,8 +985,9 @@ mod filters {
         type_: &FfiType,
         _: &dyn askama::Values,
         ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
     ) -> Result<String, askama::Error> {
-        Ok(KotlinCodeOracle.ffi_type_label_for_ffi_struct(type_, ci))
+        Ok(KotlinCodeOracle.ffi_type_label_for_ffi_struct(type_, ci, shared_crate))
     }
 
     #[askama::filter_fn]
@@ -1011,6 +1112,7 @@ mod filters {
         callable: impl Callable,
         _: &dyn askama::Values,
         ci: &ComponentInterface,
+        shared_crate: &SharedCrateStatus,
     ) -> Result<String, askama::Error> {
         let ffi_func = callable.ffi_rust_future_complete(ci);
         let call = format!("UniffiLib.{ffi_func}(future, continuation)");
@@ -1018,7 +1120,8 @@ mod filters {
         let call = match callable.return_type() {
             Some(return_type) => match FfiType::from(return_type) {
                 FfiType::RustBuffer(Some(external_meta))
-                    if external_meta.crate_name() != ci.crate_name() =>
+                    if shared_crate.package_name().is_none()
+                        && external_meta.crate_name() != ci.crate_name() =>
                 {
                     let ExternalFfiMetadata { name, .. } = external_meta;
                     let suffix = KotlinCodeOracle.class_name(ci, &name);
@@ -1058,7 +1161,10 @@ mod filters {
         _: &dyn askama::Values,
         spaces: &i32,
     ) -> Result<String, askama::Error> {
-        let escaped = docstring.as_ref().replace("*/", "*\\/").replace("/*", "/\\*");
+        let escaped = docstring
+            .as_ref()
+            .replace("*/", "*\\/")
+            .replace("/*", "/\\*");
         let middle = textwrap::indent(&textwrap::dedent(&escaped), " * ");
         let wrapped = format!("/**\n{middle}\n */");
 
@@ -1110,7 +1216,7 @@ mod test {
             ..Config::default()
         };
 
-        let bindings = generate_bindings(&config, &ci).unwrap();
+        let bindings = generate_bindings(&config, &ci, SharedCrateStatus::None).unwrap();
         let checksum_checks = bindings
             .split("private fun uniffiCheckApiChecksums")
             .nth(1)

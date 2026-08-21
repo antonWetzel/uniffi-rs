@@ -88,7 +88,7 @@
         UniffiLib.{{ callable.ffi_func().name() }}({% call arg_list_lowered(callable) %}{% endcall %}),
 {%- endmatch %}
         {{ callable|async_poll(ci) }},
-        {{ callable|async_complete(ci) }},
+        {{ callable|async_complete(ci, shared_crate) }},
         {{ callable|async_free(ci) }},
         // lift function
         {%- match callable.return_type() %}
@@ -142,7 +142,7 @@
 -#}
 {%- macro arg_list_ffi_decl(func) %}
     {%- for arg in func.arguments() %}
-        {{- arg.name()|var_name }}: {{ arg.type_().borrow()|ffi_type_name_by_value(ci) -}},
+        {{- arg.name()|var_name }}: {{ arg.type_().borrow()|ffi_type_name_by_value(ci, shared_crate) -}},
     {%- endfor %}
     {%- if func.has_rust_call_status_arg() %}uniffi_out_err: UniffiRustCallStatus, {% endif %}
 {%- endmacro -%}

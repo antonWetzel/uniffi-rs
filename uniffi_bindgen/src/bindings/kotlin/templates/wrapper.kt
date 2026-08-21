@@ -7,6 +7,15 @@
 
 package {{ config.package_name() }}
 
+{% match shared_crate %}
+{% when SharedCrateStatus::ThisCrate(_) %}
+// This is the shared crate.
+{% when SharedCrateStatus::OtherCrate(package_name) %}
+// Another crate is the shared crate.
+{% when SharedCrateStatus::None %}
+// No shared crate exists.
+{% endmatch %}
+
 // Common helper code.
 //
 // Ideally this would live in a separate .kt file where it can be unittested etc
@@ -33,23 +42,100 @@ import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 
+{% match shared_crate %}
+{% when SharedCrateStatus::ThisCrate(_) %}
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+{% if !config.disable_java_cleaner() && config.android_cleaner() %}
+import android.os.Build
+import androidx.annotation.RequiresApi
+{% endif %}
+{% when SharedCrateStatus::None %}
+{% if ci.has_async_fns() %}
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+{% endif %}
+{% if ci.has_object_definitions() && !config.disable_java_cleaner() && config.android_cleaner() %}
+import android.os.Build
+import androidx.annotation.RequiresApi
+{% endif %}
+{% when SharedCrateStatus::OtherCrate(_) %}
+{% endmatch %}
+
 {%- for req in self.imports() %}
 {{ req.render() }}
 {%- endfor %}
 
+{% match shared_crate %}
+{% when SharedCrateStatus::OtherCrate(package_name) %}
+import {{ package_name }}.*
+import {{ package_name }}.RustBuffer
+import {{ package_name }}.ForeignBytes
+import {{ package_name }}.FfiConverter
+import {{ package_name }}.FfiConverterString
+import {{ package_name }}.FfiConverterByRefBytes
+import {{ package_name }}.FfiConverterRustBuffer
+import {{ package_name }}.InternalException
+import {{ package_name }}.UNIFFI_CALL_SUCCESS
+import {{ package_name }}.UNIFFI_CALL_ERROR
+import {{ package_name }}.UNIFFI_CALL_UNEXPECTED_ERROR
+import {{ package_name }}.UniffiRustCallStatus
+import {{ package_name }}.UniffiRustCallStatusErrorHandler
+import {{ package_name }}.UniffiNullRustCallStatusErrorHandler
+import {{ package_name }}.UniffiHandleMap
+import {{ package_name }}.uniffiRustCallWithError
+import {{ package_name }}.uniffiRustCall
+import {{ package_name }}.uniffiTraitInterfaceCall
+import {{ package_name }}.uniffiTraitInterfaceCallWithError
+import {{ package_name }}.FfiConverterCallbackInterface
+{% when SharedCrateStatus::ThisCrate(_) %}
+{% when SharedCrateStatus::None %}
+{% endmatch %}
+
+{% match shared_crate %}
+{% when SharedCrateStatus::ThisCrate(_) %}
 {% include "RustBufferTemplate.kt" %}
 {% include "FfiConverterTemplate.kt" %}
-{% include "Helpers.kt" %}
+{% include "StringHelper.kt" %}
 {% include "HandleMap.kt" %}
+{% include "Helpers.kt" %}
+{% include "ObjectCleanerHelper.kt" %}
+{% when SharedCrateStatus::None %}
+{% include "RustBufferTemplate.kt" %}
+{% include "FfiConverterTemplate.kt" %}
+{% include "StringHelper.kt" %}
+{% include "HandleMap.kt" %}
+{% include "Helpers.kt" %}
+{% if ci.has_object_definitions() %}
+{% include "ObjectCleanerHelper.kt" %}
+{% endif %}
+{% when SharedCrateStatus::OtherCrate(_) %}
+{% endmatch %}
 
 // Contains loading, initialization code,
 // and the FFI Function declarations in a com.sun.jna.Library.
 {% include "NamespaceLibraryTemplate.kt" %}
 
 // Async support
-{%- if ci.has_async_fns() %}
+{% match shared_crate %}
+{% when SharedCrateStatus::ThisCrate(_) %}
 {% include "Async.kt" %}
-{%- endif %}
+{% when SharedCrateStatus::None %}
+{% if ci.has_async_fns() %}
+{% include "Async.kt" %}
+{% endif %}
+{% when SharedCrateStatus::OtherCrate(_) %}
+{% endmatch %}
 
 // Public interface members begin here.
 {{ type_helper_code }}

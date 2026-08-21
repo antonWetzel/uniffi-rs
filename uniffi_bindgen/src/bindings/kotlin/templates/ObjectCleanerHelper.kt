@@ -34,7 +34,7 @@ private class UniffiJnaCleanable(
 }
 
 {% if config.disable_java_cleaner() %}
-private fun UniffiCleaner.Companion.create(): UniffiCleaner = UniffiJnaCleaner()
+internal fun UniffiCleaner.Companion.create(): UniffiCleaner = UniffiJnaCleaner()
 {% else %}
 // We decide at uniffi binding generation time whether we were
 // using Android or not.

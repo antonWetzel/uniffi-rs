@@ -39,7 +39,6 @@ internal suspend fun<T, F, E: kotlin.Exception> uniffiRustCallAsync(
     }
 }
 
-{%- if ci.has_async_callback_interface_definition() %}
 internal inline fun<T> uniffiTraitInterfaceCallAsync(
     crossinline makeCall: suspend () -> T,
     crossinline handleSuccess: (T) -> Unit,
@@ -129,5 +128,3 @@ internal object uniffiForeignFutureDroppedCallbackImpl: UniffiForeignFutureDropp
 
 // For testing
 public fun uniffiForeignFutureHandleCount() = uniffiForeignFutureHandleMap.size
-
-{%- endif %}
